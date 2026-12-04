@@ -25,7 +25,10 @@ enum Pending {
     handler: Handler,
   },
   Emit(EmitArgs),
-  RemoveForTarget(EventTarget),
+  RemoveForTarget {
+    target: EventTarget,
+    registered_before: EventId,
+  },
 }
 
 /// Stored in [`Listeners`] to be called upon, when the event that stored it, is triggered.
@@ -129,7 +132,10 @@ impl Listeners {
         Pending::Unlisten(id) => self.unlisten(id),
         Pending::Listen { id, event, handler } => self.listen_with_id(id, event, handler),
         Pending::Emit(args) => self.emit(args)?,
-        Pending::RemoveForTarget(target) => self.remove_listeners_for_target(target),
+        Pending::RemoveForTarget {
+          target,
+          registered_before,
+        } => self.remove_listeners_for_target(target, registered_before),
       }
     }
 
@@ -188,16 +194,20 @@ impl Listeners {
     }
   }
 
-  /// Removes every Rust-side event listener registered for the exact given target.
+  /// Removes every Rust-side event listener registered for the exact given target
+  /// with an id lower than `registered_before`.
   ///
   /// Called when a window or webview is destroyed so its listeners don't leak.
   /// Global targets such as [`EventTarget::App`], [`EventTarget::Any`] and [`EventTarget::AnyLabel`] are never matched here.
-  fn remove_listeners_for_target(&self, target: EventTarget) {
+  fn remove_listeners_for_target(&self, target: EventTarget, registered_before: EventId) {
     match self.inner.handlers.try_lock() {
-      Err(_) => self.insert_pending(Pending::RemoveForTarget(target)),
+      Err(_) => self.insert_pending(Pending::RemoveForTarget {
+        target,
+        registered_before,
+      }),
       Ok(mut lock) => {
         for handlers in lock.values_mut() {
-          handlers.retain(|_, handler| handler.target != target);
+          handlers.retain(|id, handler| handler.target != target || *id >= registered_before);
         }
         lock.retain(|_, handlers| !handlers.is_empty());
       }
@@ -217,9 +227,13 @@ impl Listeners {
         if let Some(handlers) = lock.get(&emit_args.event) {
           let handlers = handlers.iter();
           let handlers = handlers.filter(|(_, h)| match_any_or_filter(&h.target, &filter));
+          let mut shared_payload: Option<Arc<str>> = None;
           for (&id, Handler { callback, .. }) in handlers {
             maybe_pending = true;
-            (callback)(Event::new(id, emit_args.payload.clone()))
+            let data = shared_payload
+              .get_or_insert_with(|| Arc::from(emit_args.payload.as_str()))
+              .clone();
+            (callback)(Event::new(id, data))
           }
         }
       }
@@ -282,13 +296,16 @@ impl Listeners {
   /// Removes all event listeners associated with a destroyed webview.
   pub(crate) fn remove_webview_listeners(&self, label: &str) {
     self.remove_webview_js_listeners(label);
-    self.remove_listeners_for_target(EventTarget::webview(label));
+    self.remove_listeners_for_target(EventTarget::webview(label), EventId::MAX);
   }
 
   /// Removes all event listeners associated with a destroyed window.
-  pub(crate) fn remove_window_listeners(&self, label: &str) {
-    self.remove_listeners_for_target(EventTarget::window(label));
-    self.remove_listeners_for_target(EventTarget::webview_window(label));
+  ///
+  /// Only those registered before `registered_before` (see [`Self::next_event_id`]) are removed,
+  /// as later ones may belong to a new window reusing the label.
+  pub(crate) fn remove_window_listeners(&self, label: &str, registered_before: EventId) {
+    self.remove_listeners_for_target(EventTarget::window(label), registered_before);
+    self.remove_listeners_for_target(EventTarget::webview_window(label), registered_before);
   }
 
   pub(crate) fn has_js_listener<F: Fn(&EventTarget) -> bool>(
@@ -306,37 +323,47 @@ impl Listeners {
     })
   }
 
-  pub(crate) fn emit_js_filter<'a, R, I, F>(
+  pub(crate) fn emit_js_filter<R, F>(
     &self,
-    mut webviews: I,
+    webviews: Vec<Webview<R>>,
     emit_args: &EmitArgs,
     filter: Option<F>,
   ) -> crate::Result<()>
   where
     R: Runtime,
-    I: Iterator<Item = &'a Webview<R>>,
     F: Fn(&EventTarget) -> bool,
   {
     let event = &emit_args.event;
-    let js_listeners = self.inner.js_event_listeners.lock().unwrap();
-    webviews.try_for_each(|webview| {
-      if let Some(handlers) = js_listeners.get(webview.label()).and_then(|s| s.get(event)) {
-        let ids = handlers
-          .iter()
-          .filter(|handler| match_any_or_filter(&handler.target, &filter))
-          .map(|handler| handler.id)
-          .collect::<Vec<_>>();
-        webview.emit_js(emit_args, &ids)?;
-      }
+    // `eval` can block until the main thread runs the script, so holding the listeners lock
+    // while waiting deadlocks any main thread code that takes it (e.g. `emit`)
+    let targets = {
+      let js_listeners = self.inner.js_event_listeners.lock().unwrap();
+      webviews
+        .into_iter()
+        .filter_map(|webview| {
+          let handlers = js_listeners.get(webview.label())?.get(event)?;
+          let ids = handlers
+            .iter()
+            .filter(|handler| match_any_or_filter(&handler.target, &filter))
+            .map(|handler| handler.id)
+            .collect::<Vec<_>>();
+          Some((webview, ids))
+        })
+        .collect::<Vec<_>>()
+    };
 
-      Ok(())
-    })
+    targets
+      .into_iter()
+      .try_for_each(|(webview, ids)| webview.emit_js(emit_args, &ids))
   }
 
-  pub(crate) fn emit_js<'a, R, I>(&self, webviews: I, emit_args: &EmitArgs) -> crate::Result<()>
+  pub(crate) fn emit_js<R>(
+    &self,
+    webviews: Vec<Webview<R>>,
+    emit_args: &EmitArgs,
+  ) -> crate::Result<()>
   where
     R: Runtime,
-    I: Iterator<Item = &'a Webview<R>>,
   {
     self.emit_js_filter(webviews, emit_args, None::<&dyn Fn(&EventTarget) -> bool>)
   }
